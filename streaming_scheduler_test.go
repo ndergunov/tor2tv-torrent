@@ -381,3 +381,19 @@ func TestStreamingRequestsFollowPriorityAcrossUnwantedPieces(t *testing.T) {
 		}
 	}
 }
+
+func TestStreamingProbeLimitUntilFirstRateSample(t *testing.T) {
+	tor, peers := newStreamingSchedulerFixture(t, 1)
+	tor.cl.lock()
+	defer tor.cl.unlock()
+	p := peers[0]
+	p.PeerMaxRequests = 128
+	p._stats.BytesReadUsefulData.Add(16 << 10)
+	if got := p.streamingRequestLimit(); got != 4 {
+		t.Fatalf("unsampled peer received queue limit %d, want 4", got)
+	}
+	p.stream.rate = 1 << 20
+	if got := p.streamingRequestLimit(); got != 96 {
+		t.Fatalf("sampled queue limit %d, want 96", got)
+	}
+}

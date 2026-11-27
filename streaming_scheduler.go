@@ -100,8 +100,11 @@ func (p *PeerConn) sampleStreamingRate(now time.Time) {
 
 func (p *PeerConn) streamingRequestLimit() int {
 	limit := 4 // A new peer must prove its speed before receiving a large queue.
-	if p._stats.BytesReadUsefulData.Int64() > 0 {
-		limit = max(1, int(math.Ceil(p.streamingRate()*1.5/float64(p.t.chunkSize))))
+	// Capacity must stay stable from queue planning through request admission
+	// under the client lock. The lifetime downloadRate uses the wall clock
+	// and can fall between the two checks during the first sampling interval.
+	if p.stream.rate > 0 && p._stats.BytesReadUsefulData.Int64() > 0 {
+		limit = max(1, int(math.Ceil(p.stream.rate*1.5/float64(p.t.chunkSize))))
 	}
 	return max(1, min(limit, p.PeerMaxRequests, maxLocalToRemoteRequests))
 }
