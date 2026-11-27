@@ -28,7 +28,7 @@ func TestStreamingPeriodicUpdatePreservesQueue(t *testing.T) {
 	}
 }
 
-func newStreamingSchedulerFixture(t *testing.T, pieces int) (*Torrent, []*PeerConn) {
+func newStreamingSchedulerFixture(t testing.TB, pieces int) (*Torrent, []*PeerConn) {
 	t.Helper()
 	cfg := TestingConfig(t)
 	cfg.DefaultStorage = &storageClient{}
@@ -324,5 +324,60 @@ func TestStreamingHighLatencyPeerCannotOwnHead(t *testing.T) {
 	peers[0].peerChoking = true
 	if !streamingHeadEligible(peers[1], 0, peers) {
 		t.Fatal("latency guard prevents scarce-peer fallback")
+	}
+}
+
+func BenchmarkStreamingFullQueues(b *testing.B) {
+	tor, _ := newStreamingSchedulerFixture(b, 28000)
+	tor.cl.lock()
+	defer tor.cl.unlock()
+	// A 512 MiB reader window in a much larger file. Peers have
+	// outstanding requests when another writer asks for a refill.
+	for i := 0; i < tor.numPieces()-512; i++ {
+		tor.pieces[i].priority = PiecePriorityNone
+		tor.updatePiecePriorityNoRequests(i)
+	}
+	tor.scheduleExclusiveStreamingRequests()
+	b.ReportAllocs()
+	for b.Loop() {
+		tor.scheduleExclusiveStreamingRequests()
+	}
+}
+
+func TestStreamingRequestsFollowPriorityAcrossUnwantedPieces(t *testing.T) {
+	tor, peers := newStreamingSchedulerFixture(t, 100)
+	tor.cl.lock()
+	defer tor.cl.unlock()
+	for i := range tor.numPieces() {
+		tor.pieces[i].priority = PiecePriorityNone
+		tor.updatePiecePriorityNoRequests(i)
+	}
+	for _, peer := range peers {
+		peer.peerChoking = true
+	}
+	tor.scheduleExclusiveStreamingRequests()
+	for _, peer := range peers {
+		if peer.requestState.Interested {
+			t.Fatal("interested without any wanted piece")
+		}
+	}
+	const target = 97
+	tor.pieces[target].priority = PiecePriorityNow
+	tor.updatePiecePriorityNoRequests(target)
+	tor.scheduleExclusiveStreamingRequests()
+	for _, peer := range peers {
+		if !peer.requestState.Interested || !peer.requestState.Requests.IsEmpty() {
+			t.Fatal("choked peer should receive interest without requests")
+		}
+	}
+	peers[1].peerChoking = false
+	tor.scheduleExclusiveStreamingRequests()
+	if tor.requestingPeer(tor.pieceRequestIndexBegin(target)) != peers[1] {
+		t.Fatal("newly wanted piece was skipped after unchoke")
+	}
+	for req := range tor.requestState {
+		if tor.pieceIndexOfRequestIndex(req) != target {
+			t.Fatalf("requested unwanted piece for block %d", req)
+		}
 	}
 }

@@ -1,6 +1,7 @@
 package torrent
 
 import (
+	"cmp"
 	"math"
 	"slices"
 	"time"
@@ -220,8 +221,7 @@ func (t *Torrent) StreamingDiagnostics() StreamingStatus {
 	return out
 }
 
-type streamBlock struct {
-	index    RequestIndex
+type streamPiece struct {
 	piece    int
 	priority PiecePriority
 }
@@ -250,6 +250,50 @@ func (t *Torrent) scheduleExclusiveStreamingRequests() {
 		return 0
 	})
 	t.closeStalledStreamingPeers(peers, now)
+	// Sort pieces, then visit their clean blocks in offset order. A full
+	// queue needs an interest update but no block enumeration.
+	type queue struct {
+		peer           *PeerConn
+		pending, free  int
+		rate, response float64
+	}
+	queues := make([]queue, 0, len(peers))
+	free := 0
+	for _, p := range peers {
+		if p.closed.IsSet() || p.needRequestUpdate == peerUpdateRequestsRemoteRejectReason ||
+			(p.peerChoking && p.peerAllowedFast.IsEmpty()) {
+			continue
+		}
+		pending := int(p.requestState.Requests.GetCardinality() + p.requestState.Cancelled.GetCardinality())
+		if slots := p.streamingRequestLimit() - pending; slots > 0 {
+			queues = append(queues, queue{p, pending, slots, p.streamingRate(), p.stream.responseTime.Seconds()})
+			free += slots
+		}
+	}
+	var pieces []streamPiece
+	interested := make(map[*PeerConn]bool, len(peers))
+	t.getRequestablePieces(func(ih metainfo.Hash, piece int, state requestStrategy.PieceRequestOrderState) bool {
+		if ih != *t.canonicalShortInfohash() {
+			return true
+		}
+		for _, p := range peers {
+			if !interested[p] && !p.closed.IsSet() && p.peerHasPiece(piece) && !p.peerAllowedFast.Contains(piece) {
+				interested[p] = true
+			}
+		}
+		if free > 0 {
+			pieces = append(pieces, streamPiece{piece, state.Priority})
+		}
+		return free > 0 || len(interested) < len(peers)
+	})
+	for _, p := range peers {
+		if !p.closed.IsSet() {
+			p.setInterested(interested[p] || (p.requestState.Interested && !p.allowSendNotInterested()))
+		}
+	}
+	if len(pieces) == 0 {
+		return
+	}
 	reserved := make(map[RequestIndex]bool)
 	for p := range t.conns {
 		// A closed connection retains ownership until the read loop has exited and
@@ -268,74 +312,55 @@ func (t *Torrent) scheduleExclusiveStreamingRequests() {
 			}
 		}
 	}
-	blocks := make([]streamBlock, 0)
-	interested := make(map[*PeerConn]bool, len(peers))
+	slices.SortFunc(pieces, func(a, b streamPiece) int {
+		if a.priority != b.priority {
+			return cmp.Compare(b.priority, a.priority)
+		}
+		return cmp.Compare(a.piece, b.piece)
+	})
 	var it typedRoaring.Iterator[RequestIndex]
-	t.getRequestablePieces(func(ih metainfo.Hash, piece int, state requestStrategy.PieceRequestOrderState) bool {
-		if ih != *t.canonicalShortInfohash() {
-			return true
-		}
-		for _, p := range peers {
-			if !p.closed.IsSet() && p.peerHasPiece(piece) && !p.peerAllowedFast.Contains(piece) {
-				interested[p] = true
+	eligible := make([]*queue, 0, len(queues))
+	for _, piece := range pieces {
+		eligible = eligible[:0]
+		for i := range queues {
+			q := &queues[i]
+			p := q.peer
+			if q.free == 0 || !p.peerHasPiece(piece.piece) || (p.peerChoking && !p.peerAllowedFast.Contains(piece.piece)) {
+				continue
 			}
+			if piece.priority >= PiecePriorityNext && !streamingHeadEligible(p, piece.piece, peers) {
+				continue
+			}
+			eligible = append(eligible, q)
 		}
-		t.iterUndirtiedRequestIndexesInPiece(&it, piece, func(req RequestIndex) {
-			if !reserved[req] {
-				blocks = append(blocks, streamBlock{req, piece, state.Priority})
+		if len(eligible) == 0 {
+			continue
+		}
+		writerFull := false
+		t.iterUndirtiedRequestIndexesInPiece(&it, piece.piece, func(req RequestIndex) {
+			if len(eligible) == 0 || writerFull || reserved[req] {
+				return
+			}
+			best := 0
+			bestTime := math.Inf(1)
+			for i, q := range eligible {
+				delivery := max(q.response, float64(q.pending+1)*float64(t.chunkSize)/q.rate)
+				if delivery < bestTime {
+					best, bestTime = i, delivery
+				}
+			}
+			q := eligible[best]
+			writerFull = !q.peer.mustRequest(req)
+			q.pending++
+			q.free--
+			free--
+			if q.free == 0 {
+				eligible = slices.Delete(eligible, best, best+1)
 			}
 		})
-		return true
-	})
-	for _, p := range peers {
-		if p.closed.IsSet() {
-			continue
+		if free == 0 || writerFull {
+			return
 		}
-		want := interested[p] || (p.requestState.Interested && !p.allowSendNotInterested())
-		p.setInterested(want)
-	}
-	slices.SortFunc(blocks, func(a, b streamBlock) int {
-		if a.priority != b.priority {
-			return int(b.priority) - int(a.priority)
-		}
-		if a.index < b.index {
-			return -1
-		}
-		if a.index > b.index {
-			return 1
-		}
-		return 0
-	})
-	for _, block := range blocks {
-		var best *PeerConn
-		bestTime := math.Inf(1)
-		for _, p := range peers {
-			if p.closed.IsSet() || !p.peerHasPiece(block.piece) || (p.peerChoking && !p.peerAllowedFast.Contains(block.piece)) {
-				continue
-			}
-			if p.needRequestUpdate == peerUpdateRequestsRemoteRejectReason {
-				continue
-			}
-			pending := int(p.requestState.Requests.GetCardinality() + p.requestState.Cancelled.GetCardinality())
-			if pending >= p.streamingRequestLimit() {
-				continue
-			}
-			if block.priority >= PiecePriorityNext && !streamingHeadEligible(p, block.piece, peers) {
-				continue
-			}
-			delivery := max(p.stream.responseTime.Seconds(), float64(pending+1)*float64(t.chunkSize)/p.streamingRate())
-			// Existing queue time is part of the estimate. Each assignment immediately
-			// changes the ordering, so both routes receive distinct blocks proportionally.
-			if delivery < bestTime {
-				best, bestTime = p, delivery
-			}
-		}
-		if best == nil {
-			continue
-		}
-		if !best.mustRequest(block.index) {
-			break
-		} // Respect writer backpressure.
 	}
 }
 
@@ -360,7 +385,7 @@ func (t *Torrent) closeStalledStreamingPeers(peers []*PeerConn, now time.Time) {
 			age := now.Sub(t.requestState[req].when)
 			// Recover holes in the urgent forward window before HTTP reaches
 			// them. Later responses must not indefinitely hide one missing block.
-			if t.piece(t.pieceIndexOfRequestIndex(req)).purePriority() < PiecePriorityNext || age < timeout {
+			if age < timeout || t.piece(t.pieceIndexOfRequestIndex(req)).purePriority() < PiecePriorityNext {
 				return true
 			}
 			for _, other := range peers {

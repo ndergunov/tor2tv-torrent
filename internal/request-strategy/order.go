@@ -64,6 +64,11 @@ func GetRequestablePieces(
 		maxUnverifiedBytes         = input.MaxUnverifiedBytes()
 	)
 	for item := range pro.tree.Scan {
+		// The tree is sorted by descending pure priority. The remaining
+		// pieces can neither yield a request nor limit a later wanted piece.
+		if item.State.Priority == types.PiecePriorityNone {
+			break
+		}
 		ih := item.Key.InfoHash.Value()
 		t := input.Torrent(ih)
 		piece := t.Piece(item.Key.Index)
